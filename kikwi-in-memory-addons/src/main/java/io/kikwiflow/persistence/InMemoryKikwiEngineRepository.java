@@ -565,7 +565,9 @@ public class InMemoryKikwiEngineRepository implements KikwiEngineRepository {
         remaining.remove(intention.branchId());
 
         ExecutableTask.Builder builder = joinTask.toBuilder().pendingBranchIds(remaining);
-        if (remaining.isEmpty()) {
+        // Mesma regra do MongoKikwiEngineRepository: só libera quem ainda está AWAITING_BRANCHES — o replay
+        // de um commit não volta para PENDING uma tarefa já liberada e readquirida.
+        if (remaining.isEmpty() && joinTask.status() == ExecutableTaskStatus.AWAITING_BRANCHES) {
             builder.status(ExecutableTaskStatus.PENDING);
         }
 
