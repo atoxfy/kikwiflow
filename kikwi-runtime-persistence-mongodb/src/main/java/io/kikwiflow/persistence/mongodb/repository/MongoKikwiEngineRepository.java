@@ -90,6 +90,8 @@ import io.kikwiflow.persistence.api.history.HistoricInstancePage;
 import io.kikwiflow.persistence.api.history.HistoricInstanceSummary;
 import org.bson.Document;
 import org.bson.conversions.Bson;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
@@ -124,6 +126,11 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
     // Documentado como máximo em docs/apis/process-instances/search/api-guide.md — antes desta constante, nada
     // no código impedia um `size` maior que este.
     private static final int MAX_PAGE_SIZE = 100;
+
+    // Resposta do Amazon DocumentDB a um índice curinga ($**): "Index type not supported : $**".
+    static final int INDEX_TYPE_NOT_SUPPORTED_ERROR_CODE = 303;
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(MongoKikwiEngineRepository.class);
 
     private final MongoClient mongoClient;
     private final String databaseName;
@@ -467,28 +474,17 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
                 List<OutboxEventEntity> orphanEvents = new ArrayList<>();
                 if (unitOfWork.branchPullIntentions() != null && !unitOfWork.branchPullIntentions().isEmpty()) {
                     for (BranchPullIntention intention : unitOfWork.branchPullIntentions()) {
-                        org.bson.conversions.Bson filter = com.mongodb.client.model.Filters.eq("_id", intention.joinTaskId());
-
-                        List<org.bson.conversions.Bson> updatePipeline = List.of(
-                                new Document("$set", new Document("pendingBranchIds",
-                                        new Document("$filter", new Document("input", "$pendingBranchIds")
-                                                .append("as", "b")
-                                                .append("cond", new Document("$ne", List.of("$$b", intention.branchId())))))),
-
-                                new Document("$set", new Document("status",
-                                        new Document("$cond", new Document("if", new Document("$eq", List.of(new Document("$size", "$pendingBranchIds"), 0)))
-                                                .append("then", "PENDING")
-                                                .append("else", "$status"))))
-                        );
-
-                        UpdateResult result = executableTasks.updateOne(clientSession, filter, updatePipeline);
+                        // Só operadores clássicos de update ($pull/$set), nunca update com aggregation pipeline
+                        // (List<Bson> com $filter/$cond): o Amazon DocumentDB recusa pipeline no lugar do
+                        // documento de update ("Wrong type for parameter u", código 14).
+                        Document after = pullBranch(clientSession, executableTasks, intention);
 
                         // Ver docs/engine/20-subprocessos-call-activity-especificacao.md, §4.4: se a
                         // coordenadora já não existe mais (timeout do boundary event apagou-a antes), o
-                        // updateOne casa zero documentos sem erro — em vez de deixar passar silencioso,
+                        // $pull casa zero documentos sem erro — em vez de deixar passar silencioso,
                         // registra ORPHANED_CHILD_COMPLETION. A identidade da instância filha vem do próprio
                         // unitOfWork (é o commit da sua própria conclusão).
-                        if (result.getMatchedCount() == 0) {
+                        if (after == null) {
                             ProcessInstance childInstance = unitOfWork.instanceToDelete() != null
                                     ? unitOfWork.instanceToDelete()
                                     : unitOfWork.instanceToUpdate();
@@ -502,6 +498,11 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
                                             intention.joinTaskId(),
                                             intention.branchId(),
                                             Instant.now())));
+                            continue;
+                        }
+
+                        if (after.getList("pendingBranchIds", Object.class, Collections.emptyList()).isEmpty()) {
+                            releaseJoinIfDrained(clientSession, executableTasks, intention.joinTaskId());
                         }
                     }
                 }
@@ -526,6 +527,47 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
                 return "Transaction committed";
             });
         }
+    }
+
+    /**
+     * Passo 1 da liberação de um join/coordenadora: remove {@code branchId} de {@code pendingBranchIds} com
+     * {@code $pull} — atômico por documento e idempotente (puxar um branch que já saiu não muda nada) — e
+     * devolve o documento já sem o branch (projeção de {@code pendingBranchIds}/{@code status}), ou
+     * {@code null} se a tarefa não existe mais (filho órfão).
+     */
+    private static Document pullBranch(ClientSession clientSession, MongoCollection<Document> executableTasks,
+                                       BranchPullIntention intention) {
+        return executableTasks.findOneAndUpdate(clientSession,
+                eq("_id", intention.joinTaskId()),
+                Updates.pull("pendingBranchIds", intention.branchId()),
+                new FindOneAndUpdateOptions()
+                        .returnDocument(ReturnDocument.AFTER)
+                        .projection(Projections.include("pendingBranchIds", "status")));
+    }
+
+    /**
+     * Passo 2, só quando o passo 1 viu o array vazio: flipa {@code AWAITING_BRANCHES -> PENDING} com um update
+     * filtrado por {@code pendingBranchIds: {$size: 0}} e pelo status anterior. O filtro é o que garante que
+     * a tarefa é liberada uma única vez:
+     * <ul>
+     *   <li>dois branches terminando juntos escrevem no mesmo documento dentro da transação — um leva
+     *       {@code WriteConflict} e o {@code withTransaction} refaz; mesmo fora de transação o {@code $pull} é
+     *       atômico, então só quem tirou o último branch vê o array vazio, e o filtro por status faz o segundo
+     *       update casar zero documentos se alguém já tiver liberado;</li>
+     *   <li>o replay de um commit (entrega pelo-menos-uma-vez) que encontra a tarefa já liberada e readquirida
+     *       ({@code LOCKED}/{@code EXECUTING}) ou já {@code PENDING} não casa o filtro e não muda nada — o
+     *       update com pipeline antigo voltava o status para {@code PENDING} nesse caso;</li>
+     *   <li>no modo SEQUENTIAL a coordenadora volta a {@code AWAITING_BRANCHES} com um branch novo; o replay do
+     *       branch anterior não o encontra no array e para no passo 1.</li>
+     * </ul>
+     */
+    private static void releaseJoinIfDrained(ClientSession clientSession, MongoCollection<Document> executableTasks,
+                                             String joinTaskId) {
+        executableTasks.updateOne(clientSession,
+                and(eq("_id", joinTaskId),
+                        Filters.size("pendingBranchIds", 0),
+                        eq("status", ExecutableTaskStatus.AWAITING_BRANCHES.name())),
+                Updates.set("status", ExecutableTaskStatus.PENDING.name()));
     }
 
     /**
@@ -1073,17 +1115,15 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
                     return "resolveCorrelationChild(ANY)";
                 }
 
-                // ALL: mesmo padrão de $filter + $cond já usado para pendingBranchIds via BranchPullIntention
-                // (ver bloco unitOfWork.branchPullIntentions() acima), agora sobre pendingCorrelationKeys.
-                List<Bson> pipeline = List.of(
-                        new Document("$set", new Document("pendingCorrelationKeys",
-                                new Document("$filter", new Document("input", "$pendingCorrelationKeys")
-                                        .append("as", "k")
-                                        .append("cond", new Document("$ne", List.of("$$k", correlationKey)))))));
-
+                // ALL: $pull da chave correlacionada (atômico por documento e idempotente), mesmo padrão do
+                // BranchPullIntention em commitWork. Nada de update com aggregation pipeline: o DocumentDB
+                // não aceita. Só quem tirou a última chave vê o array vazio.
                 Document after = externalTasks.findOneAndUpdate(clientSession,
-                        eq("_id", parentTaskId), pipeline,
-                        new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
+                        eq("_id", parentTaskId),
+                        Updates.pull("pendingCorrelationKeys", correlationKey),
+                        new FindOneAndUpdateOptions()
+                                .returnDocument(ReturnDocument.AFTER)
+                                .projection(Projections.include("pendingCorrelationKeys")));
 
                 satisfied[0] = after != null
                         && after.getList("pendingCorrelationKeys", String.class, Collections.emptyList()).isEmpty();
@@ -1311,18 +1351,14 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
 
         // activeNodeId filtra em activeNodes.<nodeId> — chave dinâmica (um nó de processo diferente por query).
         // Índice wildcard cobre qualquer nodeId sem precisar de um índice fixo por chave.
-        processInstanceCollection.createIndex(
-                Indexes.ascending("activeNodes.$**"),
-                new IndexOptions().name("active_nodes_wildcard_idx")
-        );
+        // Amazon DocumentDB não tem índice curinga: ver createWildcardIndex — degrada para COLLSCAN nesses
+        // filtros em vez de derrubar a inicialização.
+        createWildcardIndex(processInstanceCollection, "activeNodes.$**", "active_nodes_wildcard_idx");
 
         // variableEquals/variableExists filtram em variables.<chave>.value — chave definida pelo usuário do
         // processo, mesmo motivo do índice acima. Não elimina o COLLSCAN de buscas parciais/deep search (essas
         // nunca existiram aqui), só cobre o match exato hoje suportado.
-        processInstanceCollection.createIndex(
-                Indexes.ascending("variables.$**"),
-                new IndexOptions().name("variables_wildcard_idx")
-        );
+        createWildcardIndex(processInstanceCollection, "variables.$**", "variables_wildcard_idx");
 
         // indices da coleção de outbox/histórico de eventos
         MongoCollection<Document> outboxEventsCollection = getDatabase().getCollection(OUTBOX_EVENTS_COLLECTION);
@@ -1354,6 +1390,34 @@ public class MongoKikwiEngineRepository implements KikwiEngineRepository {
         );
 
         ensureOutboxTtlIndex(outboxEventsCollection);
+    }
+
+    /**
+     * Cria um índice curinga ({@code $**}). O Amazon DocumentDB não suporta esse tipo de índice e responde
+     * {@code Index type not supported : $**} (código 303): nesse caso o índice é só uma otimização perdida — os
+     * filtros por {@code activeNodes.<nó>}/{@code variables.<chave>} continuam funcionando, sem índice — então
+     * registra um WARN e segue, em vez de derrubar a inicialização. Qualquer outro erro continua sendo lançado.
+     */
+    void createWildcardIndex(MongoCollection<Document> collection, String keyPattern, String indexName) {
+        try {
+            collection.createIndex(Indexes.ascending(keyPattern), new IndexOptions().name(indexName));
+        } catch (MongoCommandException e) {
+            if (!isUnsupportedIndexType(e)) {
+                throw e;
+            }
+            LOGGER.warn("O banco recusou o índice curinga '{}' ({}) em '{}' — provavelmente Amazon DocumentDB, que não "
+                            + "suporta índices $**. Seguindo sem ele: buscas por esse campo funcionam, mas sem índice "
+                            + "(COLLSCAN). Erro {}: {}", indexName, keyPattern, collection.getNamespace().getCollectionName(),
+                    e.getErrorCode(), e.getErrorMessage());
+        }
+    }
+
+    private static boolean isUnsupportedIndexType(MongoCommandException e) {
+        if (e.getErrorCode() == INDEX_TYPE_NOT_SUPPORTED_ERROR_CODE) {
+            return true;
+        }
+        String message = e.getErrorMessage();
+        return message != null && message.toLowerCase(java.util.Locale.ROOT).contains("index type not supported");
     }
 
     /**

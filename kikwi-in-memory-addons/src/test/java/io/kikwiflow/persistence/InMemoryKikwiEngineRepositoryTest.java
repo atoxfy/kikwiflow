@@ -146,6 +146,30 @@ class InMemoryKikwiEngineRepositoryTest {
     }
 
     @Test
+    void replayedBranchPullDoesNotReleaseAnAlreadyReacquiredJoinTask() {
+        // Join já liberado e readquirido por um executor (LOCKED, array vazio): o replay do commit do último
+        // branch (entrega pelo-menos-uma-vez) não pode voltá-lo para PENDING — mesma regra do update filtrado
+        // por status do MongoKikwiEngineRepository.
+        ExecutableTask lockedJoin = ExecutableTask.builder()
+                .id("join-2")
+                .taskDefinitionId("JOIN_GATEWAY_B")
+                .processInstanceId("proc-instance-1")
+                .type(ExecutableTaskType.JOIN_GATEWAY)
+                .status(ExecutableTaskStatus.LOCKED)
+                .pendingBranchIds(new java.util.ArrayList<>())
+                .build();
+
+        repository.commitWork(new UnitOfWork(null, null, null,
+                List.of(lockedJoin), null, null, null, null, null, null, null, null, null, null, null));
+
+        repository.commitWork(new UnitOfWork(null, null, null,
+                null, null, null, null, null, null, null, null, null, null,
+                List.of(new BranchPullIntention("join-2", "branch-b")), null));
+
+        assertEquals(ExecutableTaskStatus.LOCKED, repository.findExecutableTaskById("join-2").orElseThrow().status());
+    }
+
+    @Test
     void findAndLockDueTasksLocksPendingAndReclaimsStuckLockedTask() {
         ExecutableTask pending = ExecutableTask.builder()
                 .id("task-pending")
